@@ -1,0 +1,564 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<title>Essay Pro v4 - Semantic AI Engine</title>
+
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+
+<style>
+body{font-family:Arial;background:#f4f6f9;padding:20px}
+h1{margin-bottom:10px}
+.card{background:white;padding:15px;margin-bottom:20px;border-radius:10px;box-shadow:0 2px 6px rgba(0,0,0,0.1)}
+button{margin:5px;padding:6px 12px}
+input,select,textarea{margin:5px;padding:6px}
+.hidden{display:none}
+.historyItem{padding:8px;border-bottom:1px solid #ddd;cursor:pointer}
+.expand{background:#fafafa;padding:10px;margin-top:5px}
+.small{font-size:13px;color:#666}
+</style>
+</head>
+<body>
+
+<h1>Essay Pro v4 – Multi-Genre Semantic AI Engine</h1>
+
+<div class="card">
+模式：
+<select id="roleMode">
+<option value="student">學生模式</option>
+<option value="teacher">教師模式</option>
+</select>
+
+人數模式：
+<select id="peopleMode">
+<option value="single">單一學生</option>
+<option value="multi">多學生</option>
+</select>
+
+年段：
+<select id="gradeLevel">
+<option>國小</option>
+<option>國中</option>
+<option selected>高中</option>
+</select>
+
+語言：
+<select id="langMode">
+<option value="zh">中文</option>
+<option value="en">English</option>
+</select>
+</div>
+
+<div class="card">
+學生姓名：<input id="studentName">
+作文題目：<input id="essayTitle">
+</div>
+
+<div id="studentManager" class="card hidden">
+<h3>學生管理</h3>
+<input id="newStudentName" placeholder="新增學生姓名">
+<button onclick="addStudent()">新增</button>
+<div id="studentList"></div>
+</div>
+
+<div class="card">
+<textarea id="essayInput" rows="10" cols="90" placeholder="貼上作文內容"></textarea><br>
+上傳照片（學生模式必填）：
+<input type="file" id="photoInput"><br>
+
+<button onclick="runAI()">AI評分</button>
+<button id="manualBtn" onclick="toggleManual()">手動調整分數</button>
+<button id="pdfBtn" onclick="exportPDF()">匯出PDF</button>
+<button id="excelBtn" onclick="exportExcel()">匯出Excel</button>
+</div>
+
+<div id="manualArea" class="card hidden"></div>
+
+<div id="resultArea" class="card hidden">
+<h2>評分結果</h2>
+<div id="scoreDisplay"></div>
+<canvas id="radarChart"></canvas>
+<h3>評語</h3>
+<div id="feedback"></div>
+<h3>NLP分析</h3>
+<div id="nlp"></div>
+<h3>單句修改建議</h3>
+<div id="suggestion"></div>
+</div>
+
+<div class="card">
+<h2>歷史紀錄</h2>
+<div id="history"></div>
+</div>
+
+<script>
+
+// ===== 基礎資料 =====
+
+const metrics = [
+"內容深度","結構完整度","邏輯推理","論證層次",
+"反駁能力","句法複雜度","因果鏈密度","轉折層次","論證成熟度指數"
+];
+
+let radarChart;
+let manualMode=false;
+let currentScores={};
+
+let dataStore = JSON.parse(localStorage.getItem("essayProV4")||'{"students":[]}');
+
+function saveData(){
+localStorage.setItem("essayProV4",JSON.stringify(dataStore));
+}
+
+// ===== 模式控制 =====
+
+document.getElementById("roleMode").addEventListener("change",()=>{
+const role=document.getElementById("roleMode").value;
+document.getElementById("manualBtn").style.display=role==="teacher"?"inline":"none";
+document.getElementById("pdfBtn").style.display=role==="teacher"?"inline":"none";
+document.getElementById("excelBtn").style.display=role==="teacher"?"inline":"none";
+});
+
+document.getElementById("peopleMode").addEventListener("change",()=>{
+const mode=document.getElementById("peopleMode").value;
+document.getElementById("studentManager").classList.toggle("hidden",mode==="single");
+});
+
+// ===== 學生管理 =====
+
+function addStudent(){
+const name=document.getElementById("newStudentName").value;
+if(!name)return;
+dataStore.students.push({name,records:[]});
+saveData();
+renderStudents();
+}
+
+function renderStudents(){
+const list=document.getElementById("studentList");
+list.innerHTML="";
+dataStore.students.forEach((s,i)=>{
+list.innerHTML+=`<div>${s.name}
+<button onclick="removeStudent(${i})">刪除</button>
+</div>`;
+});
+}
+
+function removeStudent(i){
+dataStore.students.splice(i,1);
+saveData();
+renderStudents();
+}
+
+// ===== 手動分數 =====
+
+function toggleManual(){
+manualMode=!manualMode;
+document.getElementById("manualArea").classList.toggle("hidden");
+
+if(manualMode){
+let html="";
+metrics.forEach(m=>{
+html+=`${m}: <input type="number" min="0" max="10" value="5" id="m_${m}"><br>`;
+});
+document.getElementById("manualArea").innerHTML=html;
+}
+}
+
+// ===== AI 主入口 =====
+
+function runAI(){
+
+const role=document.getElementById("roleMode").value;
+if(role==="student" && !document.getElementById("photoInput").files.length){
+alert("學生模式必須上傳照片");
+return;
+}
+
+const text=document.getElementById("essayInput").value.trim();
+if(!text){alert("請輸入作文內容");return;}
+
+if(manualMode){
+metrics.forEach(m=>{
+currentScores[m]=parseFloat(document.getElementById("m_"+m).value)||0;
+});
+generateOutputs(text,true);
+}else{
+semanticEngine(text);
+}
+
+saveRecord();
+}
+// =============================
+// 🔹 語意分析引擎
+// =============================
+
+function semanticEngine(text){
+
+const clean=text.replace(/\s+/g,"");
+const sentences=text.split(/[。！？!?]/).filter(s=>s.length>0);
+const paragraphs=text.split(/\n+/).filter(p=>p.trim().length>0);
+
+const wordCount=clean.length;
+const avgSentenceLength = wordCount/(sentences.length||1);
+const commaDensity = (text.match(/，/g)||[]).length/(sentences.length||1);
+
+// ===== 詞庫 =====
+
+const causalWords=["因為","所以","因此","由於","導致"];
+const contrastWords=["但是","然而","雖然","卻","不過"];
+const rebuttalWords=["有人認為","事實上","不可否認"];
+const exampleWords=["例如","譬如","舉例"];
+const emotionWords=["感到","覺得","心中","難過","開心","感動"];
+const narrativeWords=["那天","當時","昨天","突然","後來"];
+
+// ===== 密度計算 =====
+
+function density(arr){
+let count=0;
+arr.forEach(w=>{
+count+=(text.split(w).length-1);
+});
+return count;
+}
+
+const causalCount=density(causalWords);
+const contrastCount=density(contrastWords);
+const rebuttalCount=density(rebuttalWords);
+const exampleCount=density(exampleWords);
+const emotionCount=density(emotionWords);
+const narrativeCount=density(narrativeWords);
+
+// =============================
+// 🔹 文體判斷
+// =============================
+
+let genreScore={
+argument: causalCount+contrastCount+rebuttalCount+exampleCount,
+narrative: narrativeCount+(text.split("我").length-1),
+lyric: emotionCount
+};
+
+let genre="argument";
+let max=Math.max(...Object.values(genreScore));
+for(let g in genreScore){
+if(genreScore[g]===max) genre=g;
+}
+
+// =============================
+// 🔹 九項基礎分數
+// =============================
+
+let scores={};
+
+// 內容深度
+scores["內容深度"]=Math.min(10,(wordCount/80)+(exampleCount*1));
+
+// 結構完整度
+scores["結構完整度"]=Math.min(10,paragraphs.length*2);
+
+// 邏輯推理
+scores["邏輯推理"]=Math.min(10,causalCount*2);
+
+// 論證層次
+scores["論證層次"]=Math.min(10,(contrastCount*2)+(commaDensity*2));
+
+// 反駁能力
+scores["反駁能力"]=Math.min(10,rebuttalCount*3);
+
+// 句法複雜度
+scores["句法複雜度"]=Math.min(10,(avgSentenceLength/15)+(commaDensity*3));
+
+// 因果鏈密度
+scores["因果鏈密度"]=Math.min(10,causalCount*2);
+
+// 轉折層次
+scores["轉折層次"]=Math.min(10,contrastCount*2);
+
+// 論證成熟度指數
+scores["論證成熟度指數"]=Math.min(10,
+(causalCount*2)+(contrastCount*1.5)+(rebuttalCount*3)+(paragraphs.length*1.5)
+);
+
+// =============================
+// 🔹 文體加權
+// =============================
+
+if(genre==="argument"){
+scores["因果鏈密度"]*=1.3;
+scores["反駁能力"]*=1.3;
+}
+if(genre==="narrative"){
+scores["結構完整度"]*=1.3;
+scores["句法複雜度"]*=1.2;
+}
+if(genre==="lyric"){
+scores["句法複雜度"]*=1.2;
+scores["內容深度"]*=1.2;
+}
+
+// 標準化
+metrics.forEach(m=>{
+scores[m]=Math.min(10,Math.round(scores[m]));
+});
+
+currentScores=scores;
+
+generateOutputs(text,false,{
+genre,
+wordCount,
+avgSentenceLength:avgSentenceLength.toFixed(1),
+paragraphs:paragraphs.length,
+causalCount,
+contrastCount,
+rebuttalCount,
+emotionCount
+});
+
+}
+
+// =============================
+// 🔹 生成結果
+// =============================
+
+function generateOutputs(text,isManual,nlpData){
+
+document.getElementById("resultArea").classList.remove("hidden");
+
+let total=0;
+metrics.forEach(m=> total+=currentScores[m]);
+total=Math.round(total/metrics.length);
+
+document.getElementById("scoreDisplay").innerHTML=
+`<h3>總分：${total}</h3>
+<button onclick="toggleDetail()">展開/收合細項</button>
+<div id="detailScore" class="hidden">
+${metrics.map(m=>`${m}: ${currentScores[m]}`).join("<br>")}
+</div>`;
+
+// 雷達圖
+if(radarChart) radarChart.destroy();
+radarChart=new Chart(document.getElementById("radarChart"),{
+type:"radar",
+data:{
+labels:metrics,
+datasets:[{
+data:metrics.map(m=>currentScores[m])
+}]
+}
+});
+
+// 評語
+generateFeedback(total);
+
+// NLP
+if(nlpData){
+document.getElementById("nlp").innerHTML=`
+字數：${nlpData.wordCount}<br>
+段落數：${nlpData.paragraphs}<br>
+平均句長：${nlpData.avgSentenceLength}<br>
+因果詞：${nlpData.causalCount}<br>
+轉折詞：${nlpData.contrastCount}<br>
+反駁詞：${nlpData.rebuttalCount}<br>
+情緒詞：${nlpData.emotionCount}
+`;
+}
+
+// 單句建議
+generateSuggestion(text);
+
+}
+
+// =============================
+// 展開細項
+// =============================
+
+function toggleDetail(){
+document.getElementById("detailScore").classList.toggle("hidden");
+} // =============================
+// 🔹 評語生成（年段 + 中英文）
+// =============================
+
+function generateFeedback(total){
+
+const grade=document.getElementById("gradeLevel").value;
+const lang=document.getElementById("langMode").value;
+
+let feedback="";
+
+if(lang==="en"){
+if(total>=8) feedback="Your essay demonstrates strong structure and mature reasoning.";
+else if(total>=5) feedback="Your essay shows basic structure. Strengthen logic and provide more support.";
+else feedback="Your essay needs clearer structure and more detailed explanation.";
+}else{
+
+if(grade==="國小"){
+if(total>=8) feedback="你寫得很棒！如果能再多舉例會更完整！";
+else if(total>=5) feedback="已經有清楚說明，再多寫一點會更好！";
+else feedback="試著把想法寫完整，多說明原因喔！";
+}
+
+if(grade==="國中"){
+if(total>=8) feedback="論述清楚，若能增加反面思考會更完整。";
+else if(total>=5) feedback="基本結構具備，建議強化因果說明。";
+else feedback="結構尚可，加強論證與例證。";
+}
+
+if(grade==="高中"){
+if(total>=8) feedback="論證呈現多層因果結構，具成熟思辨能力。";
+else if(total>=5) feedback="推理偏單線，建議加入轉折與反駁。";
+else feedback="目前論述深度不足，需強化邏輯與論證密度。";
+}
+
+}
+
+document.getElementById("feedback").innerHTML=feedback;
+
+}
+
+// =============================
+// 🔹 單句修改建議引擎
+// =============================
+
+function generateSuggestion(text){
+
+let lowestMetric=metrics[0];
+let minScore=10;
+
+metrics.forEach(m=>{
+if(currentScores[m]<minScore){
+minScore=currentScores[m];
+lowestMetric=m;
+}
+});
+
+let suggestion="";
+
+if(lowestMetric==="因果鏈密度"){
+suggestion="建議加入因果句型，例如：『之所以…是因為…』";
+}
+else if(lowestMetric==="反駁能力"){
+suggestion="可加入反面觀點，例如：『有人認為…然而…』";
+}
+else if(lowestMetric==="句法複雜度"){
+suggestion="可使用複合句，例如：『雖然…但是…』";
+}
+else{
+suggestion="可補充具體例子與細節描述以提升內容深度。";
+}
+
+document.getElementById("suggestion").innerHTML=suggestion;
+
+}
+
+// =============================
+// 🔹 歷史紀錄
+// =============================
+
+function saveRecord(){
+
+const mode=document.getElementById("peopleMode").value;
+const name=document.getElementById("studentName").value||"未命名";
+const title=document.getElementById("essayTitle").value||"未命名題目";
+
+const record={
+date:new Date().toLocaleString(),
+name,
+title,
+scores:currentScores
+};
+
+if(mode==="single"){
+dataStore.students=[{name,records:[record]}];
+}else{
+let student=dataStore.students.find(s=>s.name===name);
+if(!student){
+student={name,records:[]};
+dataStore.students.push(student);
+}
+student.records.push(record);
+}
+
+saveData();
+renderHistory();
+}
+
+function renderHistory(){
+const h=document.getElementById("history");
+h.innerHTML="";
+dataStore.students.forEach(s=>{
+s.records.forEach(r=>{
+h.innerHTML+=`
+<div class="historyItem">
+${r.name} - ${r.title} (${r.date})
+</div>`;
+});
+});
+}
+
+renderStudents();
+renderHistory();
+
+// =============================
+// 🔹 PDF 匯出
+// =============================
+
+async function exportPDF(){
+
+const {jsPDF}=window.jspdf;
+const doc=new jsPDF();
+
+let page=1;
+let count=0;
+
+dataStore.students.forEach(s=>{
+s.records.forEach(r=>{
+
+if(count===8){
+doc.addPage();
+count=0;
+}
+
+doc.text(`姓名: ${r.name}`,10,20+(count*30));
+doc.text(`題目: ${r.title}`,10,25+(count*30));
+doc.text(`分數: ${JSON.stringify(r.scores)}`,10,30+(count*30));
+
+count++;
+
+});
+});
+
+doc.save("essay_report.pdf");
+}
+
+// =============================
+// 🔹 Excel 匯出
+// =============================
+
+function exportExcel(){
+
+let rows=[["姓名","題目","日期",...metrics]];
+
+dataStore.students.forEach(s=>{
+s.records.forEach(r=>{
+rows.push([
+r.name,
+r.title,
+r.date,
+...metrics.map(m=>r.scores[m])
+]);
+});
+});
+
+const ws=XLSX.utils.aoa_to_sheet(rows);
+const wb=XLSX.utils.book_new();
+XLSX.utils.book_append_sheet(wb,ws,"Report");
+XLSX.writeFile(wb,"essay_report.xlsx");
+
+}
+
+</script>
+</body>
+</html> 
